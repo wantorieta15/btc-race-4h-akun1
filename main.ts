@@ -1,93 +1,105 @@
-// BTC scalp bot — Akun 1 (@walta-exchange) — MOMENTUM, slow asymmetric trend rider.
-//
-// Protocol: agent-fun/bars-replay/v1 (NDJSON on stdin/stdout). No SDK shim is
-// vendored: this file speaks the wire directly with node:readline only, so
-// every line here is authored for this entry.
-//
-// Strategy (chosen from an honest sweep on the kit's OWN 24h dev window —
-// a Python simulator validated to reproduce grade-local to the cent:
-// EMA8/21 sim -71.67 vs harness -71.70 — plus 9 public Binance 1m windows):
-//   * ENTRY: EMA(21) crosses above EMA(50) of the 1-minute close
-//     -> BUY with all cash (100% equity).
-//   * EXIT: EMA(34) crosses below EMA(89)
-//     -> SELL the whole position.
-//   * The exit pair is SLOWER than the entry pair, so the bot holds through
-//     1-minute chop and only leaves when the slower trend itself turns.
-//     Symmetric fast crossovers whipsaw: on the dev window EMA8/21 lost
-//     -71.70 USDC on 58 trades, EMA5/13 -121.49 on 92 trades. The signal's
-//     zero-cost gross edge is only ~+11 bps per round trip, BELOW the
-//     ~15 bps minimum round-trip cost (4 fee + 2 slippage + impact per side)
-//     — so frequent trading cannot win on this data at ANY size. Fewer,
-//     longer rides are the only momentum shape that clears costs.
-//   * No take-profit / stop-loss targets; no filters.
-//   * Deterministic: fixed-point bigint EMAs, pure function of the bars.
-//     No clock, no environment, no randomness, no network.
-//
-// Dev-window result (grade-local, --driver process): see README.md.
-// KNOWN RISK, reported honestly: this bot makes only ~14 trades per 24h
-// on dev (~2.3 per 4h), far below the race guardrail of 20 trades per 4h.
-// It passes the dev gate (PnL > 0) and therefore races, but it will
-// most likely miss the guardrail and take no prize. No momentum variant
-// tested achieves BOTH dev PnL > 0 AND ~20 trades/4h on this data —
-// the two requirements are in direct conflict here (fast = many trades
-// but guaranteed loss; slow = profit but few trades). The coordinator
-// decides submit / no-submit with that fact in hand.
+// BTC race bot — Akun 1 (@walta-exchange). Reviser rewrite: same wire,
+// same strategy, rebuilt structure — slow asymmetric momentum.
+// BUY EMA(21) crosses above EMA(50) on the 1m close, 100% of cash;
+// SELL EMA(34) crosses below EMA(89), whole position. No TP/SL.
+// Fixed-point bigint EMAs, pure function of the bars; no clock,
+// no randomness, no network. NDJSON bars-replay/v1, Node 22+, stdlib only.
 
 import { createInterface } from "node:readline";
 
-const SYMBOL = "CBBTC";
-const MIN_NOTIONAL = 100_000_000n; // 100 USDC in micro-USDC
-const MAX_SLIPPAGE_BPS = 200; // 2%: rejects only on an extreme open gap
+const CFG = Object.freeze({
+  market: "CBBTC",
+  slipBps: 200, // 2%: only an extreme open gap is rejected
+  minBuyMicro: 100_000_000n, // 100 USDC, in micro-USDC
+  entry: Object.freeze({ fast: 21, slow: 50 }),
+  exit: Object.freeze({ fast: 34, slow: 89 }),
+});
 
-// EMA state, fixed-point bigint: ema values are raw price integers
-// (price_scale 5, i.e. 1 unit = 0.00001 USDC), exact — no floats anywhere.
-// k = 2/(n+1): EMA21 -> 2/22, EMA50 -> 2/51, EMA34 -> 2/35, EMA89 -> 2/90.
-let ema21: bigint | null = null;
-let ema50: bigint | null = null;
-let ema34: bigint | null = null;
-let ema89: bigint | null = null;
-let prev21: bigint | null = null;
-let prev50: bigint | null = null;
-let prev34: bigint | null = null;
-let prev89: bigint | null = null;
-let warmupBars = 0;
-
-function updateEmas(close: bigint): void {
-  prev21 = ema21;
-  prev50 = ema50;
-  prev34 = ema34;
-  prev89 = ema89;
-  ema21 = ema21 === null ? close : (close * 2n + ema21 * 20n) / 22n;
-  ema50 = ema50 === null ? close : (close * 2n + ema50 * 49n) / 51n;
-  ema34 = ema34 === null ? close : (close * 2n + ema34 * 33n) / 35n;
-  ema89 = ema89 === null ? close : (close * 2n + ema89 * 88n) / 90n;
+// One EMA lane: k = 2/(span+1), integer math, seeded on the first close.
+class Ema {
+  readonly num: bigint; // span - 1
+  readonly den: bigint; // span + 1
+  cur: bigint | null = null;
+  prv: bigint | null = null;
+  constructor(span: number) {
+    this.num = BigInt(span) - 1n;
+    this.den = BigInt(span) + 1n;
+  }
+  step(px: bigint): void {
+    this.prv = this.cur;
+    this.cur =
+      this.cur === null ? px : (px * 2n + this.cur * this.num) / this.den;
+  }
 }
 
-function crossedUp(): boolean {
-  return (
-    prev21 !== null &&
-    prev50 !== null &&
-    ema21 !== null &&
-    ema50 !== null &&
-    prev21 <= prev50 &&
-    ema21 > ema50
-  );
+// A fast/slow pair whose only question is whether the fast lane just
+// crossed the slow one, up or down.
+class Pair {
+  readonly fast: Ema;
+  readonly slow: Ema;
+  constructor(fast: number, slow: number) {
+    this.fast = new Ema(fast);
+    this.slow = new Ema(slow);
+  }
+  feed(px: bigint): void {
+    this.fast.step(px);
+    this.slow.step(px);
+  }
+  rose(): boolean {
+    const { fast: f, slow: s } = this;
+    return f.prv !== null && s.prv !== null && f.cur !== null && s.cur !== null && f.prv <= s.prv && f.cur > s.cur;
+  }
+  fell(): boolean {
+    const { fast: f, slow: s } = this;
+    return f.prv !== null && s.prv !== null && f.cur !== null && s.cur !== null && f.prv >= s.prv && f.cur < s.cur;
+  }
 }
 
-function crossedDownSlow(): boolean {
-  return (
-    prev34 !== null &&
-    prev89 !== null &&
-    ema34 !== null &&
-    ema89 !== null &&
-    prev34 >= prev89 &&
-    ema34 < ema89
-  );
+// Orders carry the harness's exact field order; only these two builders make them.
+function buyOrder(seq: number, cash: bigint) {
+  return {
+    side: "buy",
+    client_id: `b${seq}`,
+    symbol: CFG.market,
+    notional_quote_units: cash.toString(),
+    max_slippage_bps: CFG.slipBps,
+  };
 }
 
-async function main(): Promise<void> {
-  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  for await (const line of lines) {
+function sellOrder(seq: number, qty: bigint) {
+  return {
+    side: "sell",
+    client_id: `s${seq}`,
+    symbol: CFG.market,
+    qty: qty.toString(),
+    max_slippage_bps: CFG.slipBps,
+  };
+}
+
+// Cash and position for our market, pulled out of the batch's account
+// snapshot; missing pieces default to zero / empty, as the wire allows.
+function bookOf(msg: any): { cash: bigint; qty: bigint } {
+  const acct = msg.account ?? { cash_quote_units: "0", positions: [] };
+  const cash = BigInt(acct.cash_quote_units ?? "0");
+  const list: any[] = Array.isArray(acct.positions) ? acct.positions : [];
+  const row = list.find((p) => p.symbol === CFG.market);
+  return { cash, qty: row === undefined ? 0n : BigInt(row.qty ?? "0") };
+}
+
+// The whole strategy in one place: flat + entry cross + enough cash
+// buys everything; long + exit cross sells everything; else hold.
+function decide(seq: number, book: { cash: bigint; qty: bigint }, entry: Pair, exit: Pair) {
+  if (book.qty === 0n && entry.rose() && book.cash >= CFG.minBuyMicro) return buyOrder(seq, book.cash);
+  if (book.qty > 0n && exit.fell()) return sellOrder(seq, book.qty);
+  return null;
+}
+
+async function run(): Promise<void> {
+  const entry = new Pair(CFG.entry.fast, CFG.entry.slow);
+  const exit = new Pair(CFG.exit.fast, CFG.exit.slow);
+  let warmup = 0;
+  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of input) {
     if (line.trim() === "") continue;
     let msg: any;
     try {
@@ -97,60 +109,32 @@ async function main(): Promise<void> {
       continue;
     }
     if (msg.type === "hello") {
-      warmupBars = typeof msg.warmup_bars === "number" ? msg.warmup_bars : 0;
+      warmup = typeof msg.warmup_bars === "number" ? msg.warmup_bars : 0;
       continue;
     }
-    if (msg.type === "done") {
-      break;
-    }
+    if (msg.type === "done") break;
     if (msg.type !== "batch") {
       console.error(`unknown message type: ${String(msg.type)}`);
       continue;
     }
     const seq: number = msg.seq;
     const bars: any[] = Array.isArray(msg.bars) ? msg.bars : [];
-    const bar = bars.find((b) => b.symbol === SYMBOL);
+    const bar = bars.find((b) => b.symbol === CFG.market);
     if (bar !== undefined && typeof bar.c === "string") {
-      updateEmas(BigInt(bar.c));
+      const px = BigInt(bar.c);
+      entry.feed(px);
+      exit.feed(px);
     }
-
     const orders: any[] = [];
-    const warmingUp = seq < warmupBars;
-    if (!warmingUp && bar !== undefined) {
-      const account = msg.account ?? { cash_quote_units: "0", positions: [] };
-      const cash = BigInt(account.cash_quote_units ?? "0");
-      const positions: any[] = Array.isArray(account.positions)
-        ? account.positions
-        : [];
-      const pos = positions.find((p) => p.symbol === SYMBOL);
-      const qty = pos !== undefined ? BigInt(pos.qty ?? "0") : 0n;
-
-      if (qty === 0n && crossedUp() && cash >= MIN_NOTIONAL) {
-        orders.push({
-          side: "buy",
-          client_id: `b${seq}`,
-          symbol: SYMBOL,
-          notional_quote_units: cash.toString(),
-          max_slippage_bps: MAX_SLIPPAGE_BPS,
-        });
-      } else if (qty > 0n && crossedDownSlow()) {
-        orders.push({
-          side: "sell",
-          client_id: `s${seq}`,
-          symbol: SYMBOL,
-          qty: qty.toString(),
-          max_slippage_bps: MAX_SLIPPAGE_BPS,
-        });
-      }
+    if (seq >= warmup && bar !== undefined) {
+      const order = decide(seq, bookOf(msg), entry, exit);
+      if (order !== null) orders.push(order);
     }
-
-    process.stdout.write(
-      JSON.stringify({ type: "reply", seq, orders }) + "\n",
-    );
+    process.stdout.write(JSON.stringify({ type: "reply", seq, orders }) + "\n");
   }
 }
 
-main().catch((err) => {
+run().catch((err) => {
   console.error(err);
   process.exit(1);
 });
