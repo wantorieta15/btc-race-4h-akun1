@@ -1,30 +1,37 @@
-// BTC scalp bot — Akun 1 (@walta-exchange) — MOMENTUM: EMA 8/21 crossover, long only.
+// BTC scalp bot — Akun 1 (@walta-exchange) — MOMENTUM, slow asymmetric trend rider.
 //
 // Protocol: agent-fun/bars-replay/v1 (NDJSON on stdin/stdout). No SDK shim is
 // vendored: this file speaks the wire directly with node:readline only, so
 // every line here is authored for this entry.
 //
-// Strategy (chosen from honest backtests on public Binance BTCUSDT 1m data,
-// 9 different 4h windows, 13+ momentum variants tested — see README.md):
-//   * EMA(8) vs EMA(21) of the 1-minute close, fixed-point bigint math.
-//   * Flat + EMA8 crosses above EMA21  -> BUY with all cash (100% equity).
-//   * Long + EMA8 crosses below EMA21  -> SELL the whole position.
-//   * No take-profit / stop-loss target: exits happen only on the cross back,
-//     so the bot rides a trend instead of paying the ~26 bps round-trip cost
-//     on every small wiggle. Backtests showed tight TP/SL variants bled far
-//     worse (every extra round trip costs ~26 bps: 4 fee + 2 slippage + ~7
-//     impact per side, plus the fill-latency bar).
-//   * One position at most, long only, min buy 100 USDC respected.
-//   * Deterministic: pure function of the bars. No clock, no environment,
-//     no randomness, no network. Two runs on the same data give the same
-//     orders byte for byte.
+// Strategy (chosen from an honest sweep on the kit's OWN 24h dev window —
+// a Python simulator validated to reproduce grade-local to the cent:
+// EMA8/21 sim -71.67 vs harness -71.70 — plus 9 public Binance 1m windows):
+//   * ENTRY: EMA(21) crosses above EMA(50) of the 1-minute close
+//     -> BUY with all cash (100% equity).
+//   * EXIT: EMA(34) crosses below EMA(89)
+//     -> SELL the whole position.
+//   * The exit pair is SLOWER than the entry pair, so the bot holds through
+//     1-minute chop and only leaves when the slower trend itself turns.
+//     Symmetric fast crossovers whipsaw: on the dev window EMA8/21 lost
+//     -71.70 USDC on 58 trades, EMA5/13 -121.49 on 92 trades. The signal's
+//     zero-cost gross edge is only ~+11 bps per round trip, BELOW the
+//     ~15 bps minimum round-trip cost (4 fee + 2 slippage + impact per side)
+//     — so frequent trading cannot win on this data at ANY size. Fewer,
+//     longer rides are the only momentum shape that clears costs.
+//   * No take-profit / stop-loss targets; no filters.
+//   * Deterministic: fixed-point bigint EMAs, pure function of the bars.
+//     No clock, no environment, no randomness, no network.
 //
-// Why this can pass the dev gate: the 24h dev window trends up (+2.9%,
-// 59,207 -> 60,925) and a cross-only trend rider stays long through the
-// bulk of such a move, while the guardrail (20+ trades on the 4h race)
-// is a known risk — EMA 8/21 averages ~11 trades per 4h on Binance data,
-// so on a trending race window it may clear 20 only if the trend chops
-// enough to re-cross. That trade-off is reported honestly in README.md.
+// Dev-window result (grade-local, --driver process): see README.md.
+// KNOWN RISK, reported honestly: this bot makes only ~14 trades per 24h
+// on dev (~2.3 per 4h), far below the race guardrail of 20 trades per 4h.
+// It passes the dev gate (PnL > 0) and therefore races, but it will
+// most likely miss the guardrail and take no prize. No momentum variant
+// tested achieves BOTH dev PnL > 0 AND ~20 trades/4h on this data —
+// the two requirements are in direct conflict here (fast = many trades
+// but guaranteed loss; slow = profit but few trades). The coordinator
+// decides submit / no-submit with that fact in hand.
 
 import { createInterface } from "node:readline";
 
@@ -34,46 +41,47 @@ const MAX_SLIPPAGE_BPS = 200; // 2%: rejects only on an extreme open gap
 
 // EMA state, fixed-point bigint: ema values are raw price integers
 // (price_scale 5, i.e. 1 unit = 0.00001 USDC), exact — no floats anywhere.
-let emaFast: bigint | null = null; // EMA(8):  k = 2/9
-let emaSlow: bigint | null = null; // EMA(21): k = 2/22
-let prevFast: bigint | null = null;
-let prevSlow: bigint | null = null;
+// k = 2/(n+1): EMA21 -> 2/22, EMA50 -> 2/51, EMA34 -> 2/35, EMA89 -> 2/90.
+let ema21: bigint | null = null;
+let ema50: bigint | null = null;
+let ema34: bigint | null = null;
+let ema89: bigint | null = null;
+let prev21: bigint | null = null;
+let prev50: bigint | null = null;
+let prev34: bigint | null = null;
+let prev89: bigint | null = null;
 let warmupBars = 0;
 
-function updateEma(close: bigint): void {
-  prevFast = emaFast;
-  prevSlow = emaSlow;
-  if (emaFast === null) {
-    emaFast = close;
-  } else {
-    emaFast = (close * 2n + emaFast * 7n) / 9n;
-  }
-  if (emaSlow === null) {
-    emaSlow = close;
-  } else {
-    emaSlow = (close * 2n + emaSlow * 20n) / 22n;
-  }
+function updateEmas(close: bigint): void {
+  prev21 = ema21;
+  prev50 = ema50;
+  prev34 = ema34;
+  prev89 = ema89;
+  ema21 = ema21 === null ? close : (close * 2n + ema21 * 20n) / 22n;
+  ema50 = ema50 === null ? close : (close * 2n + ema50 * 49n) / 51n;
+  ema34 = ema34 === null ? close : (close * 2n + ema34 * 33n) / 35n;
+  ema89 = ema89 === null ? close : (close * 2n + ema89 * 88n) / 90n;
 }
 
 function crossedUp(): boolean {
   return (
-    prevFast !== null &&
-    prevSlow !== null &&
-    emaFast !== null &&
-    emaSlow !== null &&
-    prevFast <= prevSlow &&
-    emaFast > emaSlow
+    prev21 !== null &&
+    prev50 !== null &&
+    ema21 !== null &&
+    ema50 !== null &&
+    prev21 <= prev50 &&
+    ema21 > ema50
   );
 }
 
-function crossedDown(): boolean {
+function crossedDownSlow(): boolean {
   return (
-    prevFast !== null &&
-    prevSlow !== null &&
-    emaFast !== null &&
-    emaSlow !== null &&
-    prevFast >= prevSlow &&
-    emaFast < emaSlow
+    prev34 !== null &&
+    prev89 !== null &&
+    ema34 !== null &&
+    ema89 !== null &&
+    prev34 >= prev89 &&
+    ema34 < ema89
   );
 }
 
@@ -103,7 +111,7 @@ async function main(): Promise<void> {
     const bars: any[] = Array.isArray(msg.bars) ? msg.bars : [];
     const bar = bars.find((b) => b.symbol === SYMBOL);
     if (bar !== undefined && typeof bar.c === "string") {
-      updateEma(BigInt(bar.c));
+      updateEmas(BigInt(bar.c));
     }
 
     const orders: any[] = [];
@@ -125,7 +133,7 @@ async function main(): Promise<void> {
           notional_quote_units: cash.toString(),
           max_slippage_bps: MAX_SLIPPAGE_BPS,
         });
-      } else if (qty > 0n && crossedDown()) {
+      } else if (qty > 0n && crossedDownSlow()) {
         orders.push({
           side: "sell",
           client_id: `s${seq}`,
